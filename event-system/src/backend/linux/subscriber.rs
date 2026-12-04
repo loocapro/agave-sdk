@@ -16,6 +16,7 @@ use {
     std::{
         fs::File,
         io::{self, Read},
+        num::NonZeroUsize,
         os::fd::AsRawFd,
         path::PathBuf,
         time::Duration,
@@ -169,6 +170,31 @@ impl AvailableStream {
         // SAFETY:
         // The publisher is always sending byte arrays which satisfies `SliceConsumer's full-byte initialization requirement.
         let slice_consumer_result = unsafe { self.broadcast_handle.slice_consumer() };
+
+        let Ok(slice_consumer) = slice_consumer_result else {
+            return Err(TryConnectError::SubscriberSlotsExhausted);
+        };
+
+        Ok(Subscriber {
+            slice_consumer,
+            stream_name: self.stream_name,
+            schema: self.schema,
+        })
+    }
+
+    /// # Safety
+    /// No publisher of the stream may publish more than `max_publish_batch` events at once.
+    pub(crate) unsafe fn try_connect_retained(
+        self,
+        max_publish_batch: NonZeroUsize,
+    ) -> Result<Subscriber, TryConnectError> {
+        // SAFETY:
+        // - The publisher is always sending byte arrays which satisfies `SliceConsumer's full-byte initialization requirement.
+        // - The caller guarantees the bound on the publishers' batch size.
+        let slice_consumer_result = unsafe {
+            self.broadcast_handle
+                .slice_consumer_retained(max_publish_batch)
+        };
 
         let Ok(slice_consumer) = slice_consumer_result else {
             return Err(TryConnectError::SubscriberSlotsExhausted);
