@@ -3,8 +3,11 @@
 mod common;
 
 use {
-    crate::common::{TEST_EVENT, TestContextBuilder, TestEvent},
-    agave_event_system::subscriber::RecvTimeoutError,
+    crate::common::{TEST_CONFIG, TEST_EVENT, TestContextBuilder, TestEvent},
+    agave_event_system::{
+        StreamConfig, event,
+        subscriber::{RecvTimeoutError, StreamExplorer},
+    },
     rstest::rstest,
     std::{
         assert_matches,
@@ -49,4 +52,74 @@ fn recv_timeout_returns_already_published_message() {
         .unwrap();
 
     assert_eq!(received_event, TEST_EVENT);
+}
+
+#[test]
+fn payload_is_the_encoded_event_that_the_message_decodes_from() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    publisher.publish(&TEST_EVENT).unwrap();
+
+    let message = subscriber.try_recv().unwrap();
+
+    assert_eq!(
+        message.payload(),
+        wincode::serialize(&TEST_EVENT).unwrap().as_slice()
+    );
+    assert_eq!(message.decode().unwrap(), TEST_EVENT);
+}
+
+#[event(max_serialized_size = 32)]
+#[derive(Debug, PartialEq)]
+struct BoundedEvent {
+    values: Vec<u8>,
+}
+
+#[test]
+fn payload_of_a_variable_size_event_is_the_whole_cell() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    let event = BoundedEvent {
+        values: vec![1, 2, 3],
+    };
+    publisher.publish(&event).unwrap();
+
+    let message = subscriber.try_recv().unwrap();
+    let encoded_event = wincode::serialize(&event).unwrap();
+
+    assert_eq!(message.payload().len(), 32);
+    assert_eq!(&message.payload()[..encoded_event.len()], encoded_event);
+    assert_eq!(message.decode().unwrap(), event);
+}
+
+#[test]
+fn payload_is_available_to_dynamic_subscribers() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let config = StreamConfig {
+        subscriber_slots: 2,
+        ..TEST_CONFIG
+    };
+    let (factory, _typed_subscriber) =
+        test_context.create_stream_factory_with_subscriber::<TestEvent>(config);
+    let mut publisher = factory.try_create_publisher().unwrap();
+    let mut dynamic_subscriber = StreamExplorer::new(test_context.event_system_path())
+        .available_streams()
+        .next()
+        .unwrap()
+        .try_connect_dynamic()
+        .unwrap();
+    publisher.publish(&TEST_EVENT).unwrap();
+
+    let message = dynamic_subscriber.try_recv().unwrap();
+
+    assert_eq!(
+        message.payload(),
+        wincode::serialize(&TEST_EVENT).unwrap().as_slice()
+    );
 }

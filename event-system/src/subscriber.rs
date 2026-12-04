@@ -134,6 +134,17 @@ impl<Mode> std::fmt::Debug for StreamMessage<'_, Mode> {
 }
 
 impl<'a, Mode> StreamMessage<'a, Mode> {
+    /// The raw bytes of the queue cell the message was published in, without
+    /// decoding or copying them.
+    ///
+    /// The bytes are borrowed from the stream's shared memory, which the message
+    /// keeps from being overwritten until it is dropped. The slice is as long as
+    /// the stream's queue cell, which can exceed the encoded event: the encoding
+    /// is at the start and the bytes after it are unspecified.
+    pub fn payload(&self) -> &[u8] {
+        self.backend.payload()
+    }
+
     /// [`LaneMetadata`] of the lane this message was published on.
     pub fn lane_metadata(&self) -> LaneMetadata<'_> {
         LaneMetadata(self.backend.lane_metadata())
