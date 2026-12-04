@@ -2,7 +2,7 @@ use {
     super::{QUEUE_FILE_NAME_PREFIX, REQUIRED_SEALS, SCHEMA_FILE_NAME, STREAMS_DIRECTORY_NAME},
     crate::{
         stream_name::{StreamName, StreamNameValidationError},
-        subscriber::{RecvTimeoutError, TryConnectError, TryRecvError},
+        subscriber::{RecvTimeoutError, TryConnectError, TryRecoverError, TryRecvError},
     },
     nix::{
         dir::Dir,
@@ -69,6 +69,10 @@ impl Subscriber {
         LanesMetadata {
             broadcast_handle: self.slice_consumer.broadcast_handle(),
         }
+    }
+
+    pub(crate) fn slot_index(&self) -> usize {
+        self.slice_consumer.index()
     }
 }
 
@@ -165,6 +169,31 @@ impl AvailableStream {
         let Ok(slice_consumer) = slice_consumer_result else {
             return Err(TryConnectError::SubscriberSlotsExhausted);
         };
+
+        Ok(Subscriber {
+            slice_consumer,
+            stream_name: self.stream_name,
+            schema: self.schema,
+        })
+    }
+
+    /// # Safety
+    /// The subscriber that owned `slot_index` must no longer exist and no other
+    /// live handle may use the slot. Recovery must not race with connecting,
+    /// dropping or recovering any other subscriber of the stream.
+    pub(crate) unsafe fn try_recover(
+        self,
+        slot_index: usize,
+    ) -> Result<Subscriber, TryRecoverError> {
+        // SAFETY:
+        // - The publisher is always sending byte arrays which satisfies `SliceConsumer's full-byte initialization requirement.
+        // - The caller guarantees the previous owner of the slot is dead and serializes recovery.
+        let slice_consumer_result =
+            unsafe { self.broadcast_handle.recover_slice_consumer(slot_index) };
+
+        // Recovery only fails on an index outside of the queue's subscriber slots.
+        let slice_consumer =
+            slice_consumer_result.map_err(|_| TryRecoverError::InvalidSlotIndex)?;
 
         Ok(Subscriber {
             slice_consumer,
