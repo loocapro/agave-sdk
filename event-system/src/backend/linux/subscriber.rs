@@ -74,6 +74,10 @@ impl Subscriber {
     pub(crate) fn slot_index(&self) -> usize {
         self.slice_consumer.index()
     }
+
+    pub(crate) fn is_lane_drained(&self, lane: usize) -> Option<bool> {
+        self.slice_consumer.lane_is_drained(lane)
+    }
 }
 
 #[derive(Debug)]

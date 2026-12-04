@@ -103,6 +103,27 @@ impl<Mode> Subscriber<Mode> {
         self.backend.recv_timeout(timeout).map(StreamMessage::new)
     }
 
+    /// Whether this subscriber has received every message published on `lane` as
+    /// of this call, or `None` if the stream has no such lane.
+    ///
+    /// The lane is a [`LaneMetadata::lane`] index. The call compares the lane's
+    /// publication position, read once, with this subscriber's position.
+    /// `Some(true)` means no message published before that read is left to
+    /// receive on the lane:
+    ///
+    /// - A message whose publication completed before the call is counted, as
+    ///   long as something orders the call after the publication, for example
+    ///   the publisher telling the caller over a channel or a thread join.
+    /// - A message published concurrently with the call may or may not be
+    ///   counted, and `Some(true)` can be out of date as soon as it returns.
+    /// - A message still being written is not published and is not counted.
+    ///
+    /// This is a cheap read, so a subscriber that merges lanes in publish order
+    /// can call it for each lane while it picks the next message.
+    pub fn is_lane_drained(&self, lane: usize) -> Option<bool> {
+        self.backend.is_lane_drained(lane)
+    }
+
     /// Returns the [`LaneMetadata`] of every lane of the stream, including lanes
     /// that no publisher holds.
     pub fn lanes_metadata(&self) -> LanesMetadata {

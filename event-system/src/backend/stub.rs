@@ -145,6 +145,10 @@ impl Subscriber {
     pub(crate) fn slot_index(&self) -> usize {
         0
     }
+
+    pub(crate) fn is_lane_drained(&self, _lane: usize) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Debug)]
