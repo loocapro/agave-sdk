@@ -6,11 +6,13 @@ use {
     crate::common::{TEST_CONFIG, TEST_EVENT, TestContextBuilder, TestEvent},
     agave_event_system::{
         StreamConfig, event,
-        subscriber::{RecvTimeoutError, StreamExplorer},
+        publisher::PublishError,
+        subscriber::{RecvTimeoutError, StreamExplorer, TryRecvError},
     },
     rstest::rstest,
     std::{
         assert_matches,
+        num::NonZeroUsize,
         time::{Duration, Instant},
     },
 };
@@ -122,4 +124,60 @@ fn payload_is_available_to_dynamic_subscribers() {
         message.payload(),
         wincode::serialize(&TEST_EVENT).unwrap().as_slice()
     );
+}
+
+#[test]
+fn try_recv_batch_returns_consecutive_messages_of_one_lane() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    let events: Vec<_> = (0..3).map(|value| TestEvent { value }).collect();
+    publisher.publish_batch(&events).unwrap();
+
+    let batch = subscriber
+        .try_recv_batch(NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.decode(0).unwrap().unwrap(), events[0]);
+    assert_eq!(batch.decode(1).unwrap().unwrap(), events[1]);
+    assert_eq!(
+        batch.payload(1).unwrap(),
+        wincode::serialize(&events[1]).unwrap().as_slice()
+    );
+    assert!(batch.decode(2).is_none());
+    assert!(batch.payload(2).is_none());
+    assert_eq!(batch.lane_metadata().lane(), 0);
+    drop(batch);
+
+    let batch = subscriber.try_recv_batch(NonZeroUsize::MAX).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch.decode(0).unwrap().unwrap(), events[2]);
+    drop(batch);
+    assert_matches!(
+        subscriber
+            .try_recv_batch(NonZeroUsize::MAX)
+            .map(|_batch| ()),
+        Err(TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn try_recv_batch_holds_the_position_until_it_is_dropped() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    let events: Vec<_> = (0..5).map(|value| TestEvent { value }).collect();
+    publisher.publish_batch(&events).unwrap();
+
+    let batch = subscriber.try_recv_batch(NonZeroUsize::MAX).unwrap();
+    assert_eq!(batch.len(), 5);
+    assert_matches!(
+        publisher.publish_batch(&events),
+        Err(PublishError::FailedToSend)
+    );
+    drop(batch);
+
+    publisher.publish_batch(&events).unwrap();
 }

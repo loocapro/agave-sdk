@@ -132,6 +132,13 @@ impl Subscriber {
         Err(TryRecvError::Empty)
     }
 
+    pub(crate) fn try_recv_batch(
+        &mut self,
+        _max: NonZeroUsize,
+    ) -> Result<StreamBatch<'_>, TryRecvError> {
+        Err(TryRecvError::Empty)
+    }
+
     pub(crate) fn recv_timeout(
         &mut self,
         _timeout: Duration,
@@ -158,6 +165,23 @@ pub(crate) struct LanesMetadata;
 impl LanesMetadata {
     pub(crate) fn iter(&self) -> impl Iterator<Item = LaneMetadata<'_>> + '_ {
         std::iter::empty()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StreamBatch<'a>(PhantomData<&'a ()>);
+
+impl StreamBatch<'_> {
+    pub(crate) fn len(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn payload(&self, _index: usize) -> Option<&[u8]> {
+        None
+    }
+
+    pub(crate) fn lane_metadata(&self) -> LaneMetadata<'_> {
+        LaneMetadata(PhantomData)
     }
 }
 

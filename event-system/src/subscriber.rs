@@ -95,6 +95,18 @@ impl<Mode> Subscriber<Mode> {
         self.backend.try_recv().map(StreamMessage::new)
     }
 
+    /// Returns up to `max` consecutive unseen messages published on one lane, or
+    /// [`TryRecvError::Empty`] if there are none. The batch holds the subscriber's
+    /// position until it is dropped, like a [`StreamMessage`] does.
+    ///
+    /// This receives a backlog with one reservation instead of one per message.
+    pub fn try_recv_batch(
+        &mut self,
+        max: NonZeroUsize,
+    ) -> Result<StreamBatch<'_, Mode>, TryRecvError> {
+        self.backend.try_recv_batch(max).map(StreamBatch::new)
+    }
+
     /// Returns a message if there is any unseen message in the stream within the given timeout duration.
     pub fn recv_timeout(
         &mut self,
@@ -176,6 +188,58 @@ impl<'a, Mode> StreamMessage<'a, Mode> {
             backend,
             mode: PhantomData,
         }
+    }
+}
+
+/// Consecutive messages of one lane received with [`Subscriber::try_recv_batch`].
+pub struct StreamBatch<'a, Mode> {
+    backend: backend::StreamBatch<'a>,
+    mode: PhantomData<Mode>,
+}
+
+impl<Mode> std::fmt::Debug for StreamBatch<'_, Mode> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamBatch")
+            .field("mode", &std::any::type_name::<Mode>())
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl<'a, Mode> StreamBatch<'a, Mode> {
+    /// The number of messages in the batch, which is at least one.
+    #[expect(clippy::len_without_is_empty, reason = "a batch is never empty")]
+    pub fn len(&self) -> usize {
+        self.backend.len()
+    }
+
+    /// The raw bytes of the queue cell of the message at `index`, or `None` if
+    /// `index >= len`. See [`StreamMessage::payload`].
+    pub fn payload(&self, index: usize) -> Option<&[u8]> {
+        self.backend.payload(index)
+    }
+
+    /// [`LaneMetadata`] of the lane every message of the batch was published on.
+    pub fn lane_metadata(&self) -> LaneMetadata<'_> {
+        LaneMetadata(self.backend.lane_metadata())
+    }
+
+    fn new(backend: backend::StreamBatch<'a>) -> Self {
+        Self {
+            backend,
+            mode: PhantomData,
+        }
+    }
+}
+
+impl<T> StreamBatch<'_, Typed<T>>
+where
+    T: for<'de> Deserialize<'de, Dst = T>,
+{
+    /// Decodes the message at `index`, or returns `None` if `index >= len`.
+    pub fn decode(&self, index: usize) -> Option<Result<T, ReadError>> {
+        self.backend.payload(index).map(wincode::deserialize)
     }
 }
 
