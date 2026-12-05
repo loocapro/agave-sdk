@@ -40,6 +40,31 @@ pub struct Typed<T> {
     _marker: PhantomData<fn() -> T>,
 }
 
+/// A subscriber mode: [`Dynamic`] or [`Typed<T>`].
+pub trait SubscriberMode {
+    #[doc(hidden)]
+    fn check_schema(actual: &RootSchema) -> Result<(), Box<SchemaMismatch>>;
+}
+
+impl SubscriberMode for Dynamic {
+    fn check_schema(_actual: &RootSchema) -> Result<(), Box<SchemaMismatch>> {
+        Ok(())
+    }
+}
+
+impl<T: wincode_dynamic::SchemaDynamic> SubscriberMode for Typed<T> {
+    fn check_schema(actual: &RootSchema) -> Result<(), Box<SchemaMismatch>> {
+        let expected = T::schema();
+        if expected != *actual {
+            return Err(Box::new(SchemaMismatch {
+                expected,
+                actual: actual.clone(),
+            }));
+        }
+        Ok(())
+    }
+}
+
 impl<T> std::fmt::Debug for Typed<T> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -77,6 +102,11 @@ impl<Mode> Subscriber<Mode> {
     /// The name of the type that is sent on the stream.
     pub fn type_name(&self) -> &str {
         self.backend.type_name()
+    }
+
+    /// The slot [`AvailableStream::try_recover`] takes over if this subscriber dies.
+    pub fn slot_index(&self) -> usize {
+        self.backend.slot_index()
     }
 
     /// Returns a message if there is any unseen message in the stream.
@@ -222,22 +252,28 @@ impl AvailableStream {
     pub fn try_connect_typed<T: wincode_dynamic::SchemaDynamic>(
         self,
     ) -> Result<Subscriber<Typed<T>>, TryConnectTypedError> {
-        let expected_schema = T::schema();
-        let actual_schema = self.0.stream_schema();
-
-        if expected_schema != *actual_schema {
-            return Err(TryConnectTypedError::SchemaMismatch(Box::new(
-                SchemaMismatch {
-                    expected: expected_schema,
-                    actual: actual_schema.clone(),
-                },
-            )));
-        }
+        Typed::<T>::check_schema(self.0.stream_schema())
+            .map_err(TryConnectTypedError::SchemaMismatch)?;
 
         self.0
             .try_connect()
             .map(Subscriber::<Typed<T>>::new)
             .map_err(TryConnectTypedError::Connection)
+    }
+
+    /// Takes over the slot of a dead subscriber and resumes at its position.
+    ///
+    /// # Safety
+    /// - `slot_index` was held by a subscriber of this stream that is dead.
+    /// - No subscriber of the stream connects, drops or recovers concurrently.
+    pub unsafe fn try_recover<Mode: SubscriberMode>(
+        self,
+        slot_index: usize,
+    ) -> Result<Subscriber<Mode>, TryRecoverError> {
+        Mode::check_schema(self.0.stream_schema()).map_err(TryRecoverError::SchemaMismatch)?;
+
+        // SAFETY: the caller upholds the requirements of this function.
+        unsafe { self.0.try_recover(slot_index) }.map(Subscriber::new)
     }
 }
 
@@ -261,6 +297,15 @@ pub enum TryConnectTypedError {
 
     #[error(transparent)]
     Connection(#[from] TryConnectError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TryRecoverError {
+    #[error("stream schema does not match the requested type")]
+    SchemaMismatch(Box<SchemaMismatch>),
+
+    #[error("the stream has no subscriber slot with the given index")]
+    InvalidSlotIndex,
 }
 
 #[derive(Debug)]
