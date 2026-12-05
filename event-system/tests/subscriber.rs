@@ -4,7 +4,7 @@ mod common;
 
 use {
     crate::common::{TEST_EVENT, TestContextBuilder, TestEvent},
-    agave_event_system::subscriber::RecvTimeoutError,
+    agave_event_system::{Event, event, subscriber::RecvTimeoutError},
     rstest::rstest,
     std::{
         assert_matches,
@@ -49,4 +49,33 @@ fn recv_timeout_returns_already_published_message() {
         .unwrap();
 
     assert_eq!(received_event, TEST_EVENT);
+}
+
+#[event(max_serialized_size = 32)]
+struct BoundedEvent {
+    values: Vec<u8>,
+}
+
+#[test]
+fn payload_is_the_queue_cell_starting_with_the_encoded_event() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    let event = BoundedEvent {
+        values: vec![1, 2, 3],
+    };
+    publisher.publish(&event).unwrap();
+
+    let message = subscriber.try_recv().unwrap();
+
+    assert_eq!(
+        message.payload().len(),
+        size_of::<<BoundedEvent as Event>::QueueCell>()
+    );
+    assert!(
+        message
+            .payload()
+            .starts_with(&wincode::serialize(&event).unwrap())
+    );
 }
