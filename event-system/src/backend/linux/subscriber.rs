@@ -70,6 +70,10 @@ impl Subscriber {
             broadcast_handle: self.slice_consumer.broadcast_handle(),
         }
     }
+
+    pub(crate) fn is_lane_drained(&self, lane: usize) -> Option<bool> {
+        self.slice_consumer.lane_is_drained(lane)
+    }
 }
 
 #[derive(Debug)]

@@ -141,6 +141,10 @@ impl Subscriber {
     pub(crate) fn lanes_metadata(&self) -> LanesMetadata {
         LanesMetadata
     }
+
+    pub(crate) fn is_lane_drained(&self, _lane: usize) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Debug)]
