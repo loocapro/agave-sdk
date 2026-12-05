@@ -136,6 +136,17 @@ impl<Mode> Subscriber<Mode> {
         self.backend.is_lane_drained(lane)
     }
 
+    /// The number of messages received on `lane` since the stream was created,
+    /// by this subscriber and by every earlier holder of its slot that it was
+    /// recovered from, or `None` if the stream has no such lane.
+    ///
+    /// A message given back with [`StreamMessage::defer`] is not counted. Two
+    /// equal readings, also across a recovery of the slot, prove that nothing
+    /// was received on the lane in between.
+    pub fn lane_position(&self, lane: usize) -> Option<u64> {
+        self.backend.lane_position(lane)
+    }
+
     /// Returns the [`LaneMetadata`] of every lane of the stream, including lanes
     /// that no publisher holds.
     pub fn lanes_metadata(&self) -> LanesMetadata {

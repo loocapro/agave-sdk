@@ -157,6 +157,10 @@ impl Subscriber {
     pub(crate) fn is_lane_drained(&self, _lane: usize) -> Option<bool> {
         None
     }
+
+    pub(crate) fn lane_position(&self, _lane: usize) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug)]

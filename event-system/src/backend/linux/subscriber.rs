@@ -92,6 +92,12 @@ impl Subscriber {
     pub(crate) fn is_lane_drained(&self, lane: usize) -> Option<bool> {
         self.slice_consumer.lane_is_drained(lane)
     }
+
+    pub(crate) fn lane_position(&self, lane: usize) -> Option<u64> {
+        self.slice_consumer
+            .lane_cursor(lane)
+            .map(|cursor| cursor as u64)
+    }
 }
 
 #[derive(Debug)]

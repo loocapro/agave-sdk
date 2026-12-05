@@ -200,3 +200,20 @@ fn a_deferred_message_stays_in_the_stream_and_is_received_again() {
     assert_eq!(subscriber.try_recv().unwrap().decode().unwrap(), events[1]);
     assert_matches!(subscriber.try_recv().map(|_| ()), Err(TryRecvError::Empty));
 }
+
+#[test]
+fn lane_position_counts_received_messages_and_not_a_deferred_one() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    let events: Vec<_> = (0..2).map(|value| TestEvent { value }).collect();
+    publisher.publish_batch(&events).unwrap();
+    let start = subscriber.lane_position(0).unwrap();
+
+    drop(subscriber.try_recv().unwrap());
+    subscriber.try_recv().unwrap().defer();
+
+    assert_eq!(subscriber.lane_position(0), Some(start + 1));
+    assert_eq!(subscriber.lane_position(usize::MAX), None);
+}
