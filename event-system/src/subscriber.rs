@@ -1,7 +1,7 @@
 pub use wincode::ReadError;
 use {
     crate::{backend, stream_name::StreamName},
-    std::{marker::PhantomData, path::PathBuf, time::Duration},
+    std::{marker::PhantomData, num::NonZeroUsize, path::PathBuf, time::Duration},
     wincode::Deserialize,
     wincode_dynamic::{Decoder, Fields, RootSchema},
 };
@@ -222,22 +222,88 @@ impl AvailableStream {
     pub fn try_connect_typed<T: wincode_dynamic::SchemaDynamic>(
         self,
     ) -> Result<Subscriber<Typed<T>>, TryConnectTypedError> {
-        let expected_schema = T::schema();
-        let actual_schema = self.0.stream_schema();
-
-        if expected_schema != *actual_schema {
-            return Err(TryConnectTypedError::SchemaMismatch(Box::new(
-                SchemaMismatch {
-                    expected: expected_schema,
-                    actual: actual_schema.clone(),
-                },
-            )));
-        }
+        self.check_schema::<T>()
+            .map_err(TryConnectTypedError::SchemaMismatch)?;
 
         self.0
             .try_connect()
             .map(Subscriber::<Typed<T>>::new)
             .map_err(TryConnectTypedError::Connection)
+    }
+
+    /// Attempts to connect to the stream like
+    /// [`try_connect_dynamic`](Self::try_connect_dynamic), but starting each lane
+    /// at the oldest message that is safe to read instead of at the latest one.
+    ///
+    /// See [`try_connect_typed_retained`](Self::try_connect_typed_retained) for
+    /// what is received, what is left out and the safety requirement.
+    ///
+    /// # Safety
+    /// The same as [`try_connect_typed_retained`](Self::try_connect_typed_retained).
+    pub unsafe fn try_connect_dynamic_retained(
+        self,
+        max_publish_batch: NonZeroUsize,
+    ) -> Result<Subscriber<Dynamic>, TryConnectError> {
+        // SAFETY: the caller upholds the requirements of this function.
+        unsafe { self.0.try_connect_retained(max_publish_batch) }.map(Subscriber::<Dynamic>::new)
+    }
+
+    /// Attempts to connect to the stream like
+    /// [`try_connect_typed`](Self::try_connect_typed), but starting each lane at
+    /// the oldest message that is safe to read instead of at the latest one, so a
+    /// subscriber that connects shortly after the publishers started does not
+    /// miss their first messages.
+    ///
+    /// A lane keeps its most recent messages, as many as the stream's capacity.
+    /// If fewer than that were published, the subscriber receives all of them.
+    /// Otherwise it receives the retained messages except the
+    /// `max_publish_batch` oldest ones, and everything older was already
+    /// overwritten. The subscriber is as far behind the publishers as that, so
+    /// until it has read the backlog a publisher has room for only
+    /// `max_publish_batch` more messages on the lane: publishing beyond that fails
+    /// with [`PublishError::FailedToSend`](crate::publisher::PublishError::FailedToSend)
+    /// and is counted in [`LaneMetadata::rejected_items`], like for any slow
+    /// subscriber. Read the backlog promptly.
+    ///
+    /// The oldest messages cannot be included because a publisher may be
+    /// writing into them while the subscriber connects, and the subscriber has no
+    /// way to see that. A publisher in the middle of
+    /// [`Publisher::publish_batch`](crate::publisher::Publisher::publish_batch)
+    /// can overwrite as many of the oldest messages as the batch holds. Only the
+    /// publishers' batch size bounds that, so the caller has to provide it.
+    ///
+    /// # Safety
+    /// No publisher of the stream may publish more than `max_publish_batch`
+    /// events at once. [`Publisher::publish`](crate::publisher::Publisher::publish)
+    /// publishes one, and [`Publisher::publish_batch`](crate::publisher::Publisher::publish_batch)
+    /// as many as its slice has. Passing [`NonZeroUsize::MAX`] holds for any
+    /// publisher and connects at the latest message, like
+    /// [`try_connect_typed`](Self::try_connect_typed).
+    pub unsafe fn try_connect_typed_retained<T: wincode_dynamic::SchemaDynamic>(
+        self,
+        max_publish_batch: NonZeroUsize,
+    ) -> Result<Subscriber<Typed<T>>, TryConnectTypedError> {
+        self.check_schema::<T>()
+            .map_err(TryConnectTypedError::SchemaMismatch)?;
+
+        // SAFETY: the caller upholds the requirements of this function.
+        unsafe { self.0.try_connect_retained(max_publish_batch) }
+            .map(Subscriber::<Typed<T>>::new)
+            .map_err(TryConnectTypedError::Connection)
+    }
+
+    fn check_schema<T: wincode_dynamic::SchemaDynamic>(&self) -> Result<(), Box<SchemaMismatch>> {
+        let expected_schema = T::schema();
+        let actual_schema = self.0.stream_schema();
+
+        if expected_schema != *actual_schema {
+            return Err(Box::new(SchemaMismatch {
+                expected: expected_schema,
+                actual: actual_schema.clone(),
+            }));
+        }
+
+        Ok(())
     }
 }
 

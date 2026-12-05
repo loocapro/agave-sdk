@@ -10,6 +10,7 @@ use {
     std::{
         fmt::Debug,
         marker::PhantomData,
+        num::NonZeroUsize,
         path::{Path, PathBuf},
         time::Duration,
     },
@@ -211,5 +212,14 @@ impl AvailableStream {
         Ok(Subscriber {
             stream_name: self.stream_name,
         })
+    }
+
+    /// # Safety
+    /// Always sound: the stub has no publishers.
+    pub(crate) unsafe fn try_connect_retained(
+        self,
+        _max_publish_batch: NonZeroUsize,
+    ) -> Result<Subscriber, TryConnectError> {
+        self.try_connect()
     }
 }
