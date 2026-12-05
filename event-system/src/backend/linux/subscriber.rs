@@ -2,7 +2,7 @@ use {
     super::{QUEUE_FILE_NAME_PREFIX, REQUIRED_SEALS, SCHEMA_FILE_NAME, STREAMS_DIRECTORY_NAME},
     crate::{
         stream_name::{StreamName, StreamNameValidationError},
-        subscriber::{RecvTimeoutError, TryConnectError, TryRecvError},
+        subscriber::{RecvTimeoutError, TryConnectError, TryRecoverError, TryRecvError},
     },
     nix::{
         dir::Dir,
@@ -69,6 +69,10 @@ impl Subscriber {
         LanesMetadata {
             broadcast_handle: self.slice_consumer.broadcast_handle(),
         }
+    }
+
+    pub(crate) fn slot_index(&self) -> usize {
+        self.slice_consumer.index()
     }
 }
 
@@ -165,6 +169,27 @@ impl AvailableStream {
         let Ok(slice_consumer) = slice_consumer_result else {
             return Err(TryConnectError::SubscriberSlotsExhausted);
         };
+
+        Ok(Subscriber {
+            slice_consumer,
+            stream_name: self.stream_name,
+            schema: self.schema,
+        })
+    }
+
+    /// # Safety
+    /// The contract of [`crate::subscriber::AvailableStream::try_recover_dynamic`].
+    pub(crate) unsafe fn try_recover(
+        self,
+        slot_index: usize,
+    ) -> Result<Subscriber, TryRecoverError> {
+        // SAFETY:
+        // - The publisher is always sending byte arrays which satisfies `SliceConsumer's full-byte initialization requirement.
+        // - The caller upholds the recovery contract. Shaq's contract also forbids racing
+        //   with producer joins and drops, but those only claim or release a lane's
+        //   ownership word, which recovery does not access.
+        let slice_consumer = unsafe { self.broadcast_handle.recover_slice_consumer(slot_index) }
+            .map_err(|_invalid_index: shaq::error::Error| TryRecoverError::InvalidSlotIndex)?;
 
         Ok(Subscriber {
             slice_consumer,
