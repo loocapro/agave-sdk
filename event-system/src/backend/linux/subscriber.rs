@@ -10,12 +10,13 @@ use {
         sys::stat::Mode,
     },
     shaq::{
-        broadcast::{Broadcast, SliceReadGuard, UnknownType},
+        broadcast::{Broadcast, SliceReadBatch, SliceReadGuard, UnknownType},
         error::WaitError,
     },
     std::{
         fs::File,
         io::{self, Read},
+        num::NonZeroUsize,
         os::fd::AsRawFd,
         path::PathBuf,
         time::Duration,
@@ -47,6 +48,21 @@ impl Subscriber {
         Ok(StreamMessage {
             schema: &self.schema,
             read_guard,
+        })
+    }
+
+    pub(crate) fn try_recv_batch(
+        &mut self,
+        max: NonZeroUsize,
+    ) -> Result<StreamBatch<'_>, TryRecvError> {
+        let read_batch = self
+            .slice_consumer
+            .try_reserve_read_batch(max)
+            .ok_or(TryRecvError::Empty)?;
+
+        Ok(StreamBatch {
+            schema: &self.schema,
+            read_batch,
         })
     }
 
@@ -89,6 +105,31 @@ impl<'a> StreamMessage<'a> {
 
     pub(crate) fn lane_metadata(&self) -> LaneMetadata<'_> {
         LaneMetadata(self.read_guard.lane_metadata())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StreamBatch<'a> {
+    schema: &'a RootSchema,
+    read_batch: SliceReadBatch<'a>,
+}
+
+impl<'a> StreamBatch<'a> {
+    pub(crate) fn schema(&self) -> &'a RootSchema {
+        self.schema
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.read_batch.len()
+    }
+
+    pub(crate) fn payload(&self, index: usize) -> Option<&[u8]> {
+        // SAFETY: `index < len` is checked first.
+        (index < self.len()).then(|| unsafe { self.read_batch.as_slice(index) })
+    }
+
+    pub(crate) fn lane_metadata(&self) -> LaneMetadata<'_> {
+        LaneMetadata(self.read_batch.lane_metadata())
     }
 }
 

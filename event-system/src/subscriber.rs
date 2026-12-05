@@ -1,7 +1,7 @@
 pub use wincode::ReadError;
 use {
     crate::{backend, stream_name::StreamName},
-    std::{marker::PhantomData, path::PathBuf, time::Duration},
+    std::{marker::PhantomData, num::NonZeroUsize, path::PathBuf, time::Duration},
     wincode::Deserialize,
     wincode_dynamic::{Decoder, Fields, RootSchema},
 };
@@ -84,6 +84,18 @@ impl<Mode> Subscriber<Mode> {
         self.backend.try_recv().map(StreamMessage::new)
     }
 
+    /// Returns up to `max` consecutive unseen messages of one lane. Like a
+    /// [`StreamMessage`], the batch keeps them from being overwritten until it is
+    /// dropped, which receives them all at once. Until then, publishing on that lane
+    /// fails with [`PublishError::FailedToSend`](crate::publisher::PublishError::FailedToSend)
+    /// once the lane is a full ring ahead of the batch's first message.
+    pub fn try_recv_batch(
+        &mut self,
+        max: NonZeroUsize,
+    ) -> Result<StreamBatch<'_, Mode>, TryRecvError> {
+        self.backend.try_recv_batch(max).map(StreamBatch::new)
+    }
+
     /// Returns a message if there is any unseen message in the stream within the given timeout duration.
     pub fn recv_timeout(
         &mut self,
@@ -136,6 +148,64 @@ impl<'a, Mode> StreamMessage<'a, Mode> {
     }
 }
 
+/// Consecutive messages of one lane received with [`Subscriber::try_recv_batch`].
+pub struct StreamBatch<'a, Mode> {
+    backend: backend::StreamBatch<'a>,
+    mode: PhantomData<Mode>,
+}
+
+impl<Mode> std::fmt::Debug for StreamBatch<'_, Mode> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamBatch")
+            .field("mode", &std::any::type_name::<Mode>())
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl<'a, Mode> StreamBatch<'a, Mode> {
+    /// The number of messages in the batch, at least one.
+    #[expect(clippy::len_without_is_empty, reason = "a batch is never empty")]
+    pub fn len(&self) -> usize {
+        self.backend.len()
+    }
+
+    /// [`LaneMetadata`] of the lane every message of the batch was published on.
+    pub fn lane_metadata(&self) -> LaneMetadata<'_> {
+        LaneMetadata(self.backend.lane_metadata())
+    }
+
+    fn new(backend: backend::StreamBatch<'a>) -> Self {
+        Self {
+            backend,
+            mode: PhantomData,
+        }
+    }
+}
+
+impl<T> StreamBatch<'_, Typed<T>>
+where
+    T: for<'de> Deserialize<'de, Dst = T>,
+{
+    /// Decodes the message at `index`, or returns `None` if it is out of bounds.
+    pub fn decode(&self, index: usize) -> Option<Result<T, ReadError>> {
+        self.backend.payload(index).map(wincode::deserialize)
+    }
+}
+
+impl<'a> StreamBatch<'a, Dynamic> {
+    /// Decodes the message at `index` into a [`DecodedMessage`], or returns `None`
+    /// if it is out of bounds.
+    pub fn decode<'de>(
+        &'de self,
+        index: usize,
+    ) -> Option<Result<DecodedMessage<'a, 'de>, ReadError>> {
+        let payload = self.backend.payload(index)?;
+        Some(decode_dynamic(self.backend.schema(), payload))
+    }
+}
+
 impl<T> StreamMessage<'_, Typed<T>>
 where
     T: for<'de> Deserialize<'de, Dst = T>,
@@ -149,19 +219,26 @@ impl<'a> StreamMessage<'a, Dynamic> {
     /// Decodes the message into a [`DecodedMessage`], whose fields can be
     /// reflected over.
     pub fn decode<'de>(&'de self) -> Result<DecodedMessage<'a, 'de>, ReadError> {
-        Ok(match Decoder::new(self.backend.schema()) {
-            Decoder::Struct(schema_decoder) => DecodedMessage::Struct {
-                fields: schema_decoder.fields(self.backend.payload()),
-            },
-            Decoder::Enum(enum_decoder) => {
-                let variant_decoder = enum_decoder.decode_variant(self.backend.payload())?;
-                DecodedMessage::Enum {
-                    variant_name: variant_decoder.variant_name(),
-                    fields: variant_decoder.fields(),
-                }
-            }
-        })
+        decode_dynamic(self.backend.schema(), self.backend.payload())
     }
+}
+
+fn decode_dynamic<'a, 'de>(
+    schema: &'a RootSchema,
+    payload: &'de [u8],
+) -> Result<DecodedMessage<'a, 'de>, ReadError> {
+    Ok(match Decoder::new(schema) {
+        Decoder::Struct(schema_decoder) => DecodedMessage::Struct {
+            fields: schema_decoder.fields(payload),
+        },
+        Decoder::Enum(enum_decoder) => {
+            let variant_decoder = enum_decoder.decode_variant(payload)?;
+            DecodedMessage::Enum {
+                variant_name: variant_decoder.variant_name(),
+                fields: variant_decoder.fields(),
+            }
+        }
+    })
 }
 
 /// The [`LaneMetadata`] of every lane of a stream.
