@@ -183,6 +183,17 @@ impl<'a, Mode> StreamMessage<'a, Mode> {
         LaneMetadata(self.backend.lane_metadata())
     }
 
+    /// Gives the message back without receiving it.
+    ///
+    /// The subscriber's position on the message's lane stays on it, so the
+    /// stream keeps it and it is returned again by a later receive, also to a
+    /// subscriber that takes this one's slot over. The next receive looks at
+    /// the other lanes first, so they can be received while this message is
+    /// left in place.
+    pub fn defer(self) {
+        self.backend.defer();
+    }
+
     fn new(backend: backend::StreamMessage<'a>) -> Self {
         Self {
             backend,

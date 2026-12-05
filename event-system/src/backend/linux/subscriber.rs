@@ -112,6 +112,10 @@ impl<'a> StreamMessage<'a> {
     pub(crate) fn lane_metadata(&self) -> LaneMetadata<'_> {
         LaneMetadata(self.read_guard.lane_metadata())
     }
+
+    pub(crate) fn defer(self) {
+        self.read_guard.defer();
+    }
 }
 
 #[derive(Debug)]

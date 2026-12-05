@@ -203,6 +203,8 @@ impl<'a> StreamMessage<'a> {
     pub(crate) fn lane_metadata(&self) -> LaneMetadata<'_> {
         LaneMetadata(PhantomData)
     }
+
+    pub(crate) fn defer(self) {}
 }
 
 // 'a lifetime is there to match the `linux` backend, where the metadata is

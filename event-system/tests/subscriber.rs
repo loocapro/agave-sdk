@@ -181,3 +181,22 @@ fn try_recv_batch_holds_the_position_until_it_is_dropped() {
 
     publisher.publish_batch(&events).unwrap();
 }
+
+#[test]
+fn a_deferred_message_stays_in_the_stream_and_is_received_again() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let (mut publisher, mut subscriber) = test_context.create_stream_with_subscriber();
+    let events: Vec<_> = (0..2).map(|value| TestEvent { value }).collect();
+    publisher.publish_batch(&events).unwrap();
+
+    subscriber.try_recv().unwrap().defer();
+    assert_eq!(subscriber.is_lane_drained(0), Some(false));
+
+    let message = subscriber.try_recv().unwrap();
+    assert_eq!(message.decode().unwrap(), events[0]);
+    drop(message);
+    assert_eq!(subscriber.try_recv().unwrap().decode().unwrap(), events[1]);
+    assert_matches!(subscriber.try_recv().map(|_| ()), Err(TryRecvError::Empty));
+}
