@@ -9,12 +9,13 @@ use {
         publisher::{PublishError, Publisher},
         stream_policy::StreamPolicy,
         subscriber::{
-            AvailableStream, StreamExplorer, Subscriber, TryConnectError, TryConnectTypedError,
-            TryRecoverError, TryRecoverTypedError, TryRecvError, Typed,
+            AvailableStream, StreamExplorer, Subscriber, SubscriberOwner, TryConnectError,
+            TryConnectTypedError, TryRecoverError, TryRecoverTypedError, TryRecvError, Typed,
         },
     },
     std::{
         assert_matches, fs,
+        num::{NonZeroU32, NonZeroUsize},
         path::{Path, PathBuf},
         process::{Child, Command},
         time::{Duration, Instant},
@@ -237,4 +238,117 @@ fn recovery_rejects_a_slot_index_the_stream_does_not_have() {
             TryRecoverError::InvalidSlotIndex
         ))
     );
+}
+
+fn owner(tag: u32) -> SubscriberOwner {
+    SubscriberOwner::new(NonZeroU32::new(tag).unwrap())
+}
+
+fn owned_stream(event_system_path: &Path, tag: u32) -> AvailableStream {
+    available_stream(event_system_path).owned_by(owner(tag))
+}
+
+/// Publishes 0..3, receives 0 and forgets the subscriber, which stands in for a
+/// dead process.
+fn abandon(stream: &mut Stream, mut subscriber: Subscriber<Typed<TestEvent>>) -> usize {
+    let slot_index = subscriber.slot_index();
+    for value in 0..3 {
+        stream.publisher.publish(&TestEvent { value }).unwrap();
+    }
+    drop(subscriber.try_recv().unwrap());
+    std::mem::forget(subscriber);
+    slot_index
+}
+
+#[test]
+fn an_owned_recovery_resumes_a_subscriber_that_connected_with_its_owner() {
+    let mut stream = create_stream();
+    let abandoned = owned_stream(&stream.path, 7)
+        .try_connect_typed::<TestEvent>()
+        .unwrap();
+    let slot_index = abandon(&mut stream, abandoned);
+
+    // SAFETY: the subscriber that connected with owner 7 is forgotten.
+    let mut recovered =
+        unsafe { owned_stream(&stream.path, 7).try_recover_typed::<TestEvent>(slot_index) }
+            .unwrap();
+
+    assert_eq!(drain_values(&mut recovered), [1, 2]);
+}
+
+#[test]
+fn an_owned_recovery_resumes_a_subscriber_that_connected_at_the_oldest_message_with_its_owner() {
+    let mut stream = create_stream();
+    // SAFETY: the publisher publishes one event at a time.
+    let abandoned = unsafe {
+        owned_stream(&stream.path, 7)
+            .try_connect_typed_retained::<TestEvent>(NonZeroUsize::new(1).unwrap())
+    }
+    .unwrap();
+    let slot_index = abandon(&mut stream, abandoned);
+
+    // SAFETY: the subscriber that connected with owner 7 is forgotten.
+    let mut recovered =
+        unsafe { owned_stream(&stream.path, 7).try_recover_typed::<TestEvent>(slot_index) }
+            .unwrap();
+
+    assert_eq!(drain_values(&mut recovered), [1, 2]);
+}
+
+#[test]
+fn an_owned_recovery_leaves_the_slot_to_a_subscriber_of_another_owner_or_of_none() {
+    for connect in [
+        |path: &Path| available_stream(path).try_connect_typed::<TestEvent>(),
+        |path: &Path| owned_stream(path, 8).try_connect_typed::<TestEvent>(),
+    ] {
+        let mut stream = create_stream();
+        let mut holder = connect(&stream.path).unwrap();
+        for value in 0..3 {
+            stream.publisher.publish(&TestEvent { value }).unwrap();
+        }
+        drop(holder.try_recv().unwrap());
+
+        // SAFETY: owner 7 has no subscriber, and the slot of any other is left
+        // untouched.
+        let refused = unsafe {
+            owned_stream(&stream.path, 7).try_recover_typed::<TestEvent>(holder.slot_index())
+        };
+
+        assert_matches!(
+            refused,
+            Err(TryRecoverTypedError::Recovery(
+                TryRecoverError::OwnerMismatch
+            ))
+        );
+        assert_eq!(drain_values(&mut holder), [1, 2]);
+        stream.publisher.publish(&TestEvent { value: 3 }).unwrap();
+        assert_eq!(drain_values(&mut holder), [3]);
+    }
+}
+
+#[test]
+fn an_owned_recovery_of_a_free_slot_is_refused_and_leaves_it_free() {
+    let stream = create_stream();
+
+    // SAFETY: no subscriber holds the slot.
+    let refused = unsafe { owned_stream(&stream.path, 7).try_recover_dynamic(0) };
+
+    assert_matches!(refused, Err(TryRecoverError::OwnerMismatch));
+    assert!(available_stream(&stream.path).try_connect_dynamic().is_ok());
+}
+
+#[test]
+fn a_recovery_without_owner_still_takes_an_owned_slot() {
+    let mut stream = create_stream();
+    let abandoned = owned_stream(&stream.path, 7)
+        .try_connect_typed::<TestEvent>()
+        .unwrap();
+    let slot_index = abandon(&mut stream, abandoned);
+
+    // SAFETY: the abandoned subscriber is forgotten and never used again.
+    let mut recovered =
+        unsafe { available_stream(&stream.path).try_recover_typed::<TestEvent>(slot_index) }
+            .unwrap();
+
+    assert_eq!(drain_values(&mut recovered), [1, 2]);
 }
