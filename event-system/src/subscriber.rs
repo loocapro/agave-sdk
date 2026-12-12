@@ -1,7 +1,12 @@
 pub use wincode::ReadError;
 use {
     crate::{backend, stream_name::StreamName},
-    std::{marker::PhantomData, num::NonZeroUsize, path::PathBuf, time::Duration},
+    std::{
+        marker::PhantomData,
+        num::{NonZeroU32, NonZeroUsize},
+        path::PathBuf,
+        time::Duration,
+    },
     wincode::Deserialize,
     wincode_dynamic::{Decoder, Fields, RootSchema},
 };
@@ -235,11 +240,55 @@ impl LaneMetadata<'_> {
     }
 }
 
+/// A tag a subscriber records in its slot when it connects through a stream
+/// [`owned_by`](AvailableStream::owned_by) it, so that recovery of the slot can
+/// tell the subscribers of this owner from any other.
+///
+/// Recovery by slot index alone takes the slot whoever holds it. A process that
+/// recovers the slot of its own dead predecessor cannot tell that slot from
+/// one another kind of subscriber connected to in the meantime, and would take
+/// it from that subscriber. With an owner recorded beside the slot index,
+/// recovery takes over only a slot held by a subscriber that connected with the
+/// same owner, and is refused any other.
+///
+/// The tag only distinguishes owners: draw it at random, or derive it from
+/// something unique to the process lineage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubscriberOwner(NonZeroU32);
+
+impl SubscriberOwner {
+    /// An owner identified by `tag`.
+    pub const fn new(tag: NonZeroU32) -> Self {
+        Self(tag)
+    }
+
+    /// The tag this owner records in a subscriber slot.
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
 /// A discovered stream that can be connected to.
 #[derive(Debug)]
 pub struct AvailableStream(backend::AvailableStream);
 
 impl AvailableStream {
+    /// Connects and recovers as `owner`.
+    ///
+    /// A subscriber connected through the returned stream records `owner` in
+    /// its slot, in the same step that takes the slot, so the slot is never
+    /// held without it. Recovery through the returned stream
+    /// ([`try_recover_dynamic`](Self::try_recover_dynamic),
+    /// [`try_recover_typed`](Self::try_recover_typed)) takes over a slot only
+    /// if its subscriber connected with `owner`, and leaves any other slot to
+    /// its subscriber, failing with [`TryRecoverError::OwnerMismatch`].
+    ///
+    /// A stream that is not owned connects subscribers that record no owner,
+    /// and recovers a slot whoever holds it.
+    pub fn owned_by(self, owner: SubscriberOwner) -> Self {
+        Self(self.0.owned_by(owner))
+    }
+
     /// The name of the available stream.
     pub fn stream_name(&self) -> &StreamName {
         self.0.stream_name()
@@ -347,14 +396,24 @@ impl AvailableStream {
     /// died is received again. If the dead subscriber had not finished
     /// connecting, the new one starts at each lane's latest message instead.
     ///
+    /// If the stream is [`owned_by`](Self::owned_by) an owner, the slot is taken
+    /// only if the subscriber that holds it connected with that owner, by one
+    /// atomic compare-and-swap of the slot. A slot that is free, or held by a
+    /// subscriber that connected with another owner or with none, is left as it
+    /// is and recovery fails with [`TryRecoverError::OwnerMismatch`]. The
+    /// recovered subscriber keeps the owner recorded.
+    ///
     /// # Safety
     /// - The subscriber that held `slot_index` must no longer exist: its process
     ///   has exited, it is not merely stuck. The caller has to prove this, for
     ///   example by owning a file lock that only the live subscriber process
-    ///   holds.
+    ///   holds. If the stream is owned, this is required only of a subscriber
+    ///   that connected with its owner: any other is refused.
     /// - No other live subscriber may use the slot.
     /// - Recovery must not run concurrently with connecting, dropping or
-    ///   recovering any other subscriber of the same stream.
+    ///   recovering any other subscriber of the same stream. If the stream is
+    ///   owned, it may run concurrently with connecting and dropping: only
+    ///   another recovery is excluded.
     pub unsafe fn try_recover_dynamic(
         self,
         slot_index: usize,
@@ -427,6 +486,11 @@ pub enum TryConnectTypedError {
 pub enum TryRecoverError {
     #[error("the stream has no subscriber slot with the given index")]
     InvalidSlotIndex,
+    /// The stream is [`owned_by`](AvailableStream::owned_by) an owner, and the
+    /// slot is free or held by a subscriber that connected with another owner
+    /// or with none. The slot was left as it was.
+    #[error("the subscriber slot is not held by a subscriber of this owner")]
+    OwnerMismatch,
 }
 
 /// Errors that can arise when taking over a subscriber slot with

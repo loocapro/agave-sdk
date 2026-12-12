@@ -5,7 +5,9 @@ use {
         publisher::PublishError,
         stream_name::StreamName,
         stream_policy::StreamPolicy,
-        subscriber::{RecvTimeoutError, TryConnectError, TryRecoverError, TryRecvError},
+        subscriber::{
+            RecvTimeoutError, SubscriberOwner, TryConnectError, TryRecoverError, TryRecvError,
+        },
     },
     std::{
         fmt::Debug,
@@ -214,6 +216,10 @@ impl AvailableStream {
 
     pub(crate) fn stream_schema(&self) -> &RootSchema {
         &self.dummy_schema
+    }
+
+    pub(crate) fn owned_by(self, _owner: SubscriberOwner) -> Self {
+        self
     }
 
     pub(crate) fn try_connect(self) -> Result<Subscriber, TryConnectError> {
