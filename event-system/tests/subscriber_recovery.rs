@@ -9,12 +9,14 @@ use {
     agave_event_system::{
         publisher::PublishError,
         subscriber::{
-            AvailableStream, Dynamic, StreamExplorer, TryConnectError, TryRecoverError, Typed,
+            AvailableStream, Dynamic, StreamExplorer, Subscriber, SubscriberOwner, TryConnectError,
+            TryRecoverError, Typed,
         },
     },
     std::{
         assert_matches,
         io::{BufRead, BufReader},
+        num::NonZeroU32,
         path::PathBuf,
         process::{Command, Stdio},
         time::Duration,
@@ -113,4 +115,98 @@ fn recovered_subscriber_resumes_after_its_process_is_killed() {
     assert_eq!(received, unread);
     publisher.publish(&TEST_EVENT).unwrap();
     assert_received([&mut recovered]);
+}
+
+fn owner(tag: u32) -> SubscriberOwner {
+    SubscriberOwner::new(NonZeroU32::new(tag).unwrap())
+}
+
+fn owned_stream(event_system_path: PathBuf, tag: u32) -> AvailableStream {
+    available_stream(event_system_path).owned_by(owner(tag))
+}
+
+fn received(subscriber: &mut Subscriber<Typed<TestEvent>>) -> Vec<u64> {
+    std::iter::from_fn(|| Some(subscriber.try_recv().ok()?.decode().unwrap().value)).collect()
+}
+
+#[test]
+fn an_owned_recovery_resumes_a_subscriber_that_connected_with_its_owner() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let mut publisher = test_context
+        .event_system
+        .create_stream::<TestEvent>(TEST_STREAM_NAME, TEST_CONFIG)
+        .unwrap()
+        .try_create_publisher()
+        .unwrap();
+    let path = test_context.event_system_path();
+    let mut abandoned = owned_stream(path.clone(), 7)
+        .try_connect_typed::<TestEvent>()
+        .unwrap();
+    for value in 0..3 {
+        publisher.publish(&TestEvent { value }).unwrap();
+    }
+    drop(abandoned.try_recv().unwrap());
+    let slot_index = abandoned.slot_index();
+    // Leaking the subscriber stands in for a dead process.
+    std::mem::forget(abandoned);
+
+    // SAFETY: the subscriber that connected with owner 7 is forgotten.
+    let mut recovered =
+        unsafe { owned_stream(path, 7).try_recover::<Typed<TestEvent>>(slot_index) }.unwrap();
+
+    assert_eq!(received(&mut recovered), [1, 2]);
+}
+
+#[test]
+fn an_owned_recovery_leaves_the_slot_to_a_subscriber_of_another_owner_or_of_none() {
+    for tag in [None, Some(8)] {
+        let test_context = TestContextBuilder::new()
+            .with_policy_enabling_all_streams()
+            .build();
+        let mut publisher = test_context
+            .event_system
+            .create_stream::<TestEvent>(TEST_STREAM_NAME, TEST_CONFIG)
+            .unwrap()
+            .try_create_publisher()
+            .unwrap();
+        let path = test_context.event_system_path();
+        let stream = match tag {
+            Some(tag) => owned_stream(path.clone(), tag),
+            None => available_stream(path.clone()),
+        };
+        let mut holder = stream.try_connect_typed::<TestEvent>().unwrap();
+        for value in 0..3 {
+            publisher.publish(&TestEvent { value }).unwrap();
+        }
+        drop(holder.try_recv().unwrap());
+
+        // SAFETY: owner 7 has no subscriber, and the slot of any other is left
+        // untouched.
+        let refused = unsafe { owned_stream(path, 7).try_recover::<Dynamic>(holder.slot_index()) };
+
+        assert_matches!(refused, Err(TryRecoverError::OwnerMismatch));
+        assert_eq!(received(&mut holder), [1, 2]);
+        publisher.publish(&TestEvent { value: 3 }).unwrap();
+        assert_eq!(received(&mut holder), [3]);
+    }
+}
+
+#[test]
+fn an_owned_recovery_of_a_free_slot_is_refused_and_leaves_it_free() {
+    let test_context = TestContextBuilder::new()
+        .with_policy_enabling_all_streams()
+        .build();
+    let _publisher_factory = test_context
+        .event_system
+        .create_stream::<TestEvent>(TEST_STREAM_NAME, TEST_CONFIG)
+        .unwrap();
+    let path = test_context.event_system_path();
+
+    // SAFETY: no subscriber holds the slot.
+    let refused = unsafe { owned_stream(path.clone(), 7).try_recover::<Dynamic>(0) };
+
+    assert_matches!(refused, Err(TryRecoverError::OwnerMismatch));
+    assert!(available_stream(path).try_connect_dynamic().is_ok());
 }
