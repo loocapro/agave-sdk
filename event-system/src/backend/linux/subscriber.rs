@@ -2,7 +2,9 @@ use {
     super::{QUEUE_FILE_NAME_PREFIX, REQUIRED_SEALS, SCHEMA_FILE_NAME, STREAMS_DIRECTORY_NAME},
     crate::{
         stream_name::{StreamName, StreamNameValidationError},
-        subscriber::{RecvTimeoutError, TryConnectError, TryRecoverError, TryRecvError},
+        subscriber::{
+            RecvTimeoutError, SubscriberOwner, TryConnectError, TryRecoverError, TryRecvError,
+        },
     },
     nix::{
         dir::Dir,
@@ -10,8 +12,8 @@ use {
         sys::stat::Mode,
     },
     shaq::{
-        broadcast::{Broadcast, SliceReadGuard, UnknownType},
-        error::WaitError,
+        broadcast::{Broadcast, ConsumerOwner, SliceReadGuard, UnknownType},
+        error::{Error as ShaqError, WaitError},
     },
     std::{
         fs::File,
@@ -158,13 +160,26 @@ pub(crate) struct AvailableStream {
     stream_name: StreamName,
     schema: RootSchema,
     broadcast_handle: Broadcast<UnknownType>,
+    owner: Option<ConsumerOwner>,
 }
 
 impl AvailableStream {
+    pub(crate) fn owned_by(self, owner: SubscriberOwner) -> Self {
+        Self {
+            owner: Some(ConsumerOwner::new(owner.get())),
+            ..self
+        }
+    }
+
     pub(crate) fn try_connect(self) -> Result<Subscriber, TryConnectError> {
         // SAFETY:
         // The publisher is always sending byte arrays which satisfies `SliceConsumer's full-byte initialization requirement.
-        let slice_consumer_result = unsafe { self.broadcast_handle.slice_consumer() };
+        let slice_consumer_result = unsafe {
+            match self.owner {
+                Some(owner) => self.broadcast_handle.slice_consumer_owned(owner),
+                None => self.broadcast_handle.slice_consumer(),
+            }
+        };
 
         let Ok(slice_consumer) = slice_consumer_result else {
             return Err(TryConnectError::SubscriberSlotsExhausted);
@@ -186,8 +201,18 @@ impl AvailableStream {
         // SAFETY: the publisher sends fully initialized byte arrays and the caller
         // upholds the recovery contract. Producer joins and drops only touch a lane's
         // ownership word, which recovery does not access.
-        let slice_consumer = unsafe { self.broadcast_handle.recover_slice_consumer(slot_index) }
-            .map_err(|_| TryRecoverError::InvalidSlotIndex)?;
+        let slice_consumer = unsafe {
+            match self.owner {
+                Some(owner) => self
+                    .broadcast_handle
+                    .recover_slice_consumer_owned(slot_index, owner),
+                None => self.broadcast_handle.recover_slice_consumer(slot_index),
+            }
+        }
+        .map_err(|error| match error {
+            ShaqError::ConsumerOwnerMismatch => TryRecoverError::OwnerMismatch,
+            _ => TryRecoverError::InvalidSlotIndex,
+        })?;
 
         Ok(Subscriber {
             slice_consumer,
@@ -242,6 +267,7 @@ impl AvailableStream {
             stream_name,
             schema,
             broadcast_handle,
+            owner: None,
         })
     }
 }
